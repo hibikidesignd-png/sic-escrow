@@ -10,7 +10,10 @@ This script asserts the causes, not the symptom:
 
   * live v0.3.0 getTask returns 11 words / 352 bytes (status at word 7)
   * v0.4 source struct declares 13 static fields  (status at word 8)
-  * a 416-byte payload read with v0.3 offsets is REJECTED, never decoded as 50
+  * the v0.4 field offsets are pinned by name, not assumed
+  * a 13-word payload is REJECTED by the strict v0.3 decoder
+  * a lenient v0.3 reader (offsets, no width check) reports 50 as status --
+    this is the actual bug, demonstrated rather than described
   * getTask(nextTaskId) reverts rather than returning zeroed words
 
 Stdlib only. Read-only eth_call. No keys, no writes, no dependencies.
@@ -42,6 +45,9 @@ V3_LAYOUT = ["poster", "worker", "amount", "deadline", "postedAt", "submittedAt"
              "feeBpsSnapshot", "status", "specHash", "resultHash", "disputeReasonHash"]
 V3_WORDS = len(V3_LAYOUT)          # 11
 V3_STATUS_IX = V3_LAYOUT.index("status")   # 7
+
+# v0.4 word index for each field this test depends on.
+V4_EXPECT = {"taskArbiter": 2, "feeBpsSnapshot": 7, "status": 8, "bounty": 9}
 
 fails = []
 
@@ -92,6 +98,18 @@ def decode_v3(payload_words):
     }
 
 
+def decode_v3_lenient(payload_words):
+    """The bug, reproduced: v0.3 offsets with the width check removed.
+
+    This is what a fixed-offset consumer does when handed a v0.4 payload. It does
+    not fail; it returns a status that is really feeBpsSnapshot.
+    """
+    named = dict(zip(V3_LAYOUT, payload_words))
+    st = int(named["status"], 16)
+    return {"status": st,
+            "statusName": STATUS[st] if st < len(STATUS) else "Unknown(%d)" % st}
+
+
 def parse_v04_struct():
     req = urllib.request.Request(SRC, headers={"User-Agent": "sic-check-abi"})
     src = urllib.request.urlopen(req, timeout=40).read().decode()
@@ -121,25 +139,36 @@ def main():
     print("\n[v0.4 source struct]")
     check(len(fields) == 13, "v0.4 Task declares 13 static fields", "%d bytes" % (len(fields) * 32))
     names = [n for _, n in fields]
-    check("taskArbiter" in names, "v0.4 inserts taskArbiter")
-    check("bounty" in names, "v0.4 inserts bounty")
-    if "status" in names:
-        check(names.index("status") == 8, "v0.4 status is word 8", "= v0.3 offset + 1")
+    # Pin the offsets the decoder cares about by name. Without this the v0.4 shift
+    # can reappear silently; a bare field count does not catch a reordering.
+    for name, want in V4_EXPECT.items():
+        if name in names:
+            check(names.index(name) == want, "v0.4 %s is word %d" % (name, want),
+                  "got %d" % names.index(name))
+        else:
+            check(False, "v0.4 declares %s" % name, "missing from struct Task")
 
     print("\n[the misread a test must catch]")
-    # A 416-byte payload must not be decodable with 11-word offsets.
+    # A synthetic 13-word v0.4 payload with word 7 = feeBpsSnapshot (50) and
+    # word 8 = status (Accepted). Chosen so the two layouts visibly disagree.
     fake_416 = ["%064x" % v for v in range(len(fields))]
+    fake_416[7] = "%064x" % 50
+    fake_416[8] = "%064x" % 5
+
     try:
         decode_v3(fake_416)
-        check(False, "416-byte payload is rejected by the v0.3 decoder",
+        check(False, "13-word payload is rejected by the v0.3 decoder",
               "it decoded successfully - this is the regression")
     except ValueError:
-        check(True, "416-byte payload is rejected by the v0.3 decoder")
+        check(True, "13-word payload is rejected by the v0.3 decoder")
 
-    # The specific confusion: word 7 is feeBpsSnapshot, and with 13 words the
-    # value at word 7 is still feeBpsSnapshot, so a fixed-offset decoder reports
-    # 50 as the status instead of raising.
-    check(int(fake_416[7], 16) == 7, "word 7 differs between layouts (7 vs feeBpsSnapshot)")
+    lenient = decode_v3_lenient(fake_416)
+    check(lenient["status"] == 50,
+          "lenient v0.3 reader reports 50 (feeBpsSnapshot) as status",
+          "%d (%s)" % (lenient["status"], lenient["statusName"]))
+    check(lenient["status"] != int(fake_416[8], 16),
+          "...and that is NOT the real status",
+          "real status is word 8 = %d" % int(fake_416[8], 16))
 
     if offline:
         print("\n(--offline: skipped live eth_call)\n")
